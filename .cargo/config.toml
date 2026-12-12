@@ -1,0 +1,5 @@
+# The C library is linked statically: the program then loads no shared
+# library at startup, so the only files it ever opens are the ones listed in
+# src/main.rs. Needs the static libc (package libc6-dev on Ubuntu).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

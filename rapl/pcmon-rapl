@@ -1,0 +1,43 @@
+#!/bin/bash
+#
+# pcmon-rapl - exposes the CPU power as a one-second average.
+#
+# The CPU energy counter (RAPL) is readable only by root by choice of the
+# kernel: read at high frequency it leaks information about what the other
+# programs are doing (Platypus attack, 2020). This service runs as root, reads
+# the counter once per second and writes to a file only the average power of
+# the last second, in tenths of a watt, followed by the time of the measurement
+# in seconds:
+#
+#     /run/pcmon-rapl/cpu_watts  ->  "653 1765459200"   (65.3 W)
+#
+# It reads no input, opens no connection and starts no other program. The paths
+# are fixed. The only file it writes is in the directory that systemd creates
+# for the service and removes when the service stops.
+
+set -u
+LC_ALL=C
+ZONE=/sys/class/powercap/intel-rapl:0
+OUT=/run/pcmon-rapl/cpu_watts
+
+read -r name < "$ZONE/name" || exit 1
+[[ $name == package-* ]] || { echo "pcmon-rapl: $ZONE is not the processor's counter" >&2; exit 1; }
+read -r MAX < "$ZONE/max_energy_range_uj" || exit 1
+read -r prev < "$ZONE/energy_uj" || exit 1
+[[ -n $MAX && $MAX != *[!0-9]* && -n $prev && $prev != *[!0-9]* ]] || exit 1
+tp=${EPOCHREALTIME/./}
+
+exec {SLP}<> <(:)             # silent channel: `read -t` uses it to wait without `sleep`
+while :; do
+  read -r -t 1 -u "$SLP" _
+  cur=''
+  read -r cur < "$ZONE/energy_uj" || continue
+  [[ -n $cur && $cur != *[!0-9]* ]] || continue
+  t=${EPOCHREALTIME/./}
+  d=$(( cur - prev ))
+  (( d < 0 )) && d=$(( d + MAX ))              # the counter starts again from zero when it reaches its maximum
+  dt=$(( t - tp ))
+  # microjoules divided by microseconds = watts; times ten = tenths of a watt
+  (( dt > 0 )) && printf '%d %d\n' $(( d * 10 / dt )) "${t:0:-6}" > "$OUT"
+  prev=$cur; tp=$t
+done

@@ -1,0 +1,51 @@
+[Unit]
+Description=CPU power (RAPL) for pcmon: one-second average in /run/pcmon-rapl/cpu_watts
+
+[Service]
+Type=exec
+ExecStart=/usr/local/sbin/pcmon-rapl
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+# Runs as root because the energy counter is readable only by root, but with
+# no other privilege: no capability, no network, read-only file system except
+# its own directory in /run.
+User=root
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# The watts file is readable only by the "marco" group, not by every user.
+# Whoever runs pcmon as another user must change this group.
+Group=marco
+UMask=0027
+RuntimeDirectory=pcmon-rapl
+RuntimeDirectoryMode=0750
+
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=none
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+MemoryMax=32M
+TasksMax=4
+
+[Install]
+WantedBy=multi-user.target
