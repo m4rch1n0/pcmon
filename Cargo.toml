@@ -3,6 +3,7 @@ name = "pcmon-rs"
 version = "0.1.0"
 edition = "2021"
 description = "Terminal monitor for CPU, memory, disks, network and AMD GPU"
+license = "MIT"
 publish = false
 
 [dependencies]
