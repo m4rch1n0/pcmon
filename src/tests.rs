@@ -65,6 +65,23 @@ impl Tree {
         self.put("proc/stat", s);
     }
 
+    /// The kernel's tables of local addresses and of connected networks:
+    /// (interface, address, length of the network prefix).
+    fn addresses(&self, list: &[(&str, [u8; 4], u32)]) {
+        let mut trie = String::from("Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n");
+        let hex = |a: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(a));
+        let mut route = String::from("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n");
+        route += &format!("enp7s0\t00000000\t{}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n", hex([192, 168, 1, 1]));
+        for &(iface, a, prefix) in list {
+            trie += &format!("     |-- {}.{}.{}.{}\n        /32 host LOCAL\n", a[0], a[1], a[2], a[3]);
+            let mask = (u32::MAX << (32 - prefix)).to_be_bytes();
+            let net = [a[0] & mask[0], a[1] & mask[1], a[2] & mask[2], a[3] & mask[3]];
+            route += &format!("{iface}\t{}\t00000000\t0001\t0\t0\t0\t{}\t0\t0\t0\n", hex(net), hex(mask));
+        }
+        self.put("proc/net/fib_trie", trie);
+        self.put("proc/net/route", route);
+    }
+
     fn metrics(&self, edit: impl FnOnce(&mut Vec<u8>)) {
         let mut b = vec![0u8; 120];
         let mut put = |o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
@@ -92,6 +109,8 @@ impl Tree {
         t.put("run/cpu_watts", "123 4102444800\n");
         t.put("proc/sys/kernel/hostname", "testhost\n");
         t.put("proc/sys/kernel/osrelease", "7.0.0-test\n");
+        t.put("proc/cpuinfo", "processor\t: 0\nvendor_id\t: GenuineIntel\nmodel name\t: Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz\n");
+        t.addresses(&[("lo", [127, 0, 0, 1], 8), ("docker0", [172, 17, 0, 1], 16), ("enp7s0", [192, 168, 1, 10], 24)]);
         t.cpu_stat(100, 900);
         t.put(
             "proc/meminfo",
@@ -142,6 +161,7 @@ impl Tree {
         let gpu = "sys/class/drm/card1/device";
         t.put(&format!("{gpu}/vendor"), "0x1002\n");
         t.put(&format!("{gpu}/device"), "0x73bf\n");
+        t.put(&format!("{gpu}/revision"), "0xc0\n");
         t.put("sys/class/drm/card1-DP-1/status", "connected\n");
         t.put(&format!("{gpu}/mem_info_vram_total"), "17163091968\n");
         t.put(&format!("{gpu}/mem_info_vram_used"), "1073741824\n");
@@ -196,6 +216,7 @@ fn discovery_finds_the_machine() {
     let t = Tree::new();
     let hw = discover(&t.root());
     assert_eq!((hw.host.as_str(), hw.os_name.as_str(), hw.kernel.as_str()), ("testhost", "Test OS 1.0", "7.0.0-test"));
+    assert_eq!(hw.cpu_model, "Intel Core i9-10900K");
     assert_eq!((hw.ncpu, hw.cores.len()), (4, 2));
     assert_eq!((hw.cores[0].a, hw.cores[0].b, hw.cores[1].a, hw.cores[1].b), (0, Some(2), 1, Some(3)));
     assert!(hw.cores.iter().all(|c| c.temp.is_some()));
@@ -205,7 +226,9 @@ fn discovery_finds_the_machine() {
     assert_eq!(hw.disks[0].temp_crit, Some(85000));
     assert!(hw.disks[1].temp.is_none());
     assert_eq!((hw.net_ifaces.clone(), hw.net_label.as_str()), (vec!["enp7s0".to_string()], "enp7s0"));
+    assert_eq!(hw.net_shown, vec!["enp7s0".to_string()]);
     let gpu = hw.gpu.expect("the AMD card");
+    assert_eq!(gpu.model, Some("AMD Radeon RX 6900 XT"));
     assert_eq!((gpu.name.as_str(), gpu.id.as_str(), gpu.sclk_max, gpu.vram_total_kb), ("Navi 21", "0x73bf", 2660, 16760832));
     assert_eq!((gpu.crit_edge, gpu.crit_hot, gpu.crit_mem), (Some(100000), Some(110000), Some(100000)));
     assert_eq!((gpu.render_node.as_str(), gpu.card_node.as_str()), ("/dev/dri/renderD128", "/dev/dri/card1"));
@@ -263,11 +286,11 @@ fn rest_reads_and_shows_values() {
         "thermal throttle +0 ms/min",
         "fans 801/802/803 rpm",
         "chipset 33°C",
-        "Test OS 1.0",
-        "kernel 7.0.0-test",
+        "Intel Core i9-10900K ─ Test OS 1.0 ─ kernel 7.0.0-test",
+        "IPv4 192.168.1.10 ",
+        "AMD Radeon RX 6900 XT ─ Navi 21 (0x73bf)",
         "RAM 33-35°C (2 modules)",
         "I/O wait 1.50%",
-        "Navi 21 (0x73bf)",
         "junction 45°C",
         "fan 800 rpm (50%)",
         "PCIe 8 GT/s x16",
@@ -284,6 +307,64 @@ fn rest_reads_and_shows_values() {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
     assert!(!text.contains("swap"), "unused swap takes no room on the summary");
+}
+
+#[test]
+fn model_names_and_addresses_on_the_details_only() {
+    let t = Tree::new();
+    let g = glyphs();
+    let mut app = t.app(1);
+    app.tick();
+    // the summary neither shows nor reads them
+    assert_eq!(app.d.ipv4, None);
+    let text = screen_text(&mut app, 80, 12, &g).join("\n");
+    assert!(!text.contains("IPv4") && !text.contains("i9-10900K") && !text.contains("Radeon"), "{text}");
+    // the details read the addresses when they are shown, then with the very slow sensors
+    app.set_screen(2);
+    assert_eq!(app.d.ipv4, Some(vec![[192, 168, 1, 10]]), "only the interface on screen, not docker0 or lo");
+    let net_row = |app: &mut App, w: usize| screen_text(app, w, 26, &g).into_iter().find(|r| r.contains(" NET ")).unwrap();
+    assert!(net_row(&mut app, 100).contains("IPv4 192.168.1.10 "));
+    t.addresses(&[("enp7s0", [10, 20, 30, 40], 8), ("docker0", [172, 17, 0, 1], 16)]);
+    for _ in 0..crate::config::VSLOW_EVERY {
+        app.tick();
+    }
+    assert!(net_row(&mut app, 100).contains("IPv4 10.20.30.40 "));
+    // an interface without address, then tables that cannot be read or are rubbish
+    t.addresses(&[("docker0", [172, 17, 0, 1], 16)]);
+    app.set_screen(1);
+    app.set_screen(2);
+    assert!(net_row(&mut app, 100).contains("IPv4 none "));
+    t.put("proc/net/route", b"\x1b[2J\xff\0\n\x1b[31m\tzz\t\x07\n".repeat(50));
+    app.set_screen(1);
+    app.set_screen(2);
+    assert!(net_row(&mut app, 100).contains("IPv4 none "));
+    t.remove("proc/net/fib_trie");
+    app.set_screen(1);
+    app.set_screen(2);
+    assert!(net_row(&mut app, 100).contains("IPv4 n/a "));
+    // a window too narrow for the address leaves it out whole
+    t.addresses(&[("enp7s0", [192, 168, 100, 200], 24)]);
+    app.set_screen(1);
+    app.set_screen(2);
+    assert!(net_row(&mut app, 100).contains("IPv4 192.168.100.200 "));
+    let narrow = net_row(&mut app, 70);
+    assert!(!narrow.contains("IPv4") && !narrow.contains("192"), "{narrow}");
+
+    // two interfaces up, each with its address
+    t.put("sys/class/net/wlan0/device/x", "");
+    t.put("sys/class/net/wlan0/operstate", "up\n");
+    t.addresses(&[("enp7s0", [192, 168, 1, 10], 24), ("wlan0", [192, 168, 2, 20], 24), ("docker0", [172, 17, 0, 1], 16)]);
+    let mut app = t.app(2);
+    let row = net_row(&mut app, 100);
+    assert!(row.contains("enp7s0+wlan0") && row.contains("IPv4 192.168.1.10 · 192.168.2.20 "), "{row}");
+
+    // a card that is not in the list keeps the name of its chip; a processor without name takes no room
+    t.put("sys/class/drm/card1/device/revision", "0xff\n");
+    t.put("proc/cpuinfo", "processor\t: 0\nBogoMIPS\t: 50.00\n");
+    let mut app = t.app(2);
+    let text = screen_text(&mut app, 100, 26, &g).join("\n");
+    assert!(text.contains("─ gpu ─ Navi 21 (0x73bf) ─") && text.contains("─ system ─ Test OS 1.0 ─"), "{text}");
+    assert!(!text.contains("Radeon"));
 }
 
 #[test]
@@ -590,6 +671,8 @@ fn hostile_process_text_never_reaches_the_screen() {
     t.put("proc/301/cmdline", b"\x1b[41m\x1b[2J\x07\x08\x7f\xff\xfe\0\x9b0m\0".repeat(40));
     t.put("proc/sys/kernel/hostname", "host\x1b[2J\nsecond line\n");
     t.put("etc/os-release", "PRETTY_NAME=\"\x1b[5mBlink\x07 OS\"\n");
+    t.put("proc/cpuinfo", b"model name\t: \x1b[2J\x1b]0;cpu\x07Fake\x9b31m(R) \xff\xfeChip CPU @ \x1b[999;999H\n");
+    t.put("sys/class/drm/card1/device/revision", "\x1b[2J\n");
     let mut app = t.app(2);
     std::thread::sleep(std::time::Duration::from_millis(30));
     for pid in [100, 200, 300, 301] {
@@ -612,6 +695,8 @@ fn hostile_process_text_never_reaches_the_screen() {
     }
     assert!(app.hw.host.starts_with("host") && !app.hw.host.contains('\x1b'));
     assert_eq!(app.hw.os_name, "5mBlink OS");
+    assert_eq!(app.hw.cpu_model, "2J0cpuFake31m Chip");
+    assert_eq!(app.hw.gpu.as_ref().unwrap().model, None);
     // the command line is cut at the fixed limit and cleaned
     let cmd = app.procs.cmdline(&app.root, 301).to_string();
     assert!(cmd.len() <= crate::config::CMDLINE_MAX && cmd.bytes().all(|b| (0x20..0x7f).contains(&b)), "{cmd:?}");

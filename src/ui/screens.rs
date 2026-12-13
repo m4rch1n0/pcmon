@@ -746,6 +746,9 @@ fn details(app: &mut App, c: &mut Canvas, g: &Glyphs) -> usize {
 
     // system: memory, disks, network
     let mut r = rule(c, g, y, g.ml, g.mr).at(3, &title("system"));
+    if !hw.cpu_model.is_empty() {
+        r = r.at(3, &Text::new().v(&hw.cpu_model));
+    }
     if !hw.os_name.is_empty() {
         r = r.at(3, &Text::new().v(&hw.os_name));
     }
@@ -808,6 +811,20 @@ fn details(app: &mut App, c: &mut Canvas, g: &Glyphs) -> usize {
     let col = if net.len() > 15 { 13 + net.len() } else { 28 };
     c.text(x(col), y, &Text::new().d(format_args!("{} ", g.down)).add(&rate_opt(d.net_rate.map(|r| r.0))));
     c.text(x(col + 15), y, &Text::new().d(format_args!("{} ", g.up)).add(&rate_opt(d.net_rate.map(|r| r.1))));
+    let ip = Text::new().d("IPv4 ");
+    let ip = match d.ipv4.as_deref() {
+        None => ip.add(&na()),
+        Some([]) => ip.v("none"),
+        Some(list) => list.iter().enumerate().fold(ip, |t, (i, a)| {
+            let t = if i > 0 { t.d(format_args!(" {} ", g.dot)) } else { t };
+            t.v(format_args!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+        }),
+    };
+    // shown whole or not at all
+    let ip_col = (col + 30).max(58);
+    if x(ip_col) + ip.width() + 2 <= w {
+        c.text(x(ip_col), y, &ip);
+    }
     y += 1;
 
     // GPU
@@ -818,6 +835,9 @@ fn details(app: &mut App, c: &mut Canvas, g: &Glyphs) -> usize {
     }
     r = r.at(3, &title("gpu"));
     if let Some(gpu) = &hw.gpu {
+        if let Some(model) = gpu.model {
+            r = r.at(3, &Text::new().v(model));
+        }
         r.at(3, &Text::new().v(format_args!("{} ({})", gpu.name, gpu.id)));
     }
     y += 1;

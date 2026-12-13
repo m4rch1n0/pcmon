@@ -4,7 +4,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::config::{AVG_SAMPLES, THR_WINDOW_S};
-use crate::io::{Root, Src};
+use crate::io::{read_once, Root, Src};
 use crate::parse::{self, CpuTimes, Mem};
 use crate::sensors::Hw;
 
@@ -72,6 +72,8 @@ pub struct Data {
     pub throttle_ms: Option<u64>,
     pub ram_temp: Option<(i64, i64)>,
     pub chipset_temp: Option<i64>,
+    /// IPv4 addresses of the interfaces shown; `None` = the tables could not be read
+    pub ipv4: Option<Vec<[u8; 4]>>,
 }
 
 /// The driver's single files, used when the gpu_metrics table is not usable.
@@ -94,6 +96,9 @@ pub struct Sampler {
     uptime: Src,
     watts: Src,
     netdev: Src,
+    /// read once in a while: opened each time, not kept
+    fib_trie: String,
+    route: String,
     prev_cpu: Vec<Option<CpuTimes>>,
     prev_t: Option<Instant>,
     khz_hist: Vec<[u64; AVG_SAMPLES]>,
@@ -109,6 +114,9 @@ pub struct Sampler {
     thr_n: usize,
     gpu_files: Option<GpuFiles>,
 }
+
+/// Size of the read buffer: the largest file read whole.
+const MAX_TABLE: usize = 65536;
 
 fn epoch_s() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -129,7 +137,7 @@ impl Sampler {
             }
         });
         Sampler {
-            buf: vec![0; 65536],
+            buf: vec![0; MAX_TABLE],
             stat: p("stat"),
             meminfo: p("meminfo"),
             psi_mem: p("pressure/memory"),
@@ -138,6 +146,8 @@ impl Sampler {
             uptime: p("uptime"),
             watts: Src::new(root.watts.clone()),
             netdev: p("net/dev"),
+            fib_trie: format!("{}/net/fib_trie", root.proc),
+            route: format!("{}/net/route", root.proc),
             prev_cpu: vec![None; hw.ncpu + 1],
             prev_t: None,
             khz_hist: vec![[0; AVG_SAMPLES]; hw.cores.len()],
@@ -378,12 +388,32 @@ impl Sampler {
         }
     }
 
-    /// The power cap of the GPU changes only when the user changes it.
-    pub fn very_slow(&mut self, hw: &mut Hw, d: &mut Data) {
+    /// The power cap of the GPU changes only when the user changes it, the
+    /// addresses (shown only on the details screen) when the network does.
+    pub fn very_slow(&mut self, hw: &mut Hw, d: &mut Data, detail: bool) {
         if let Some(gpu) = hw.gpu.as_mut() {
             if let Some(cap) = gpu.power_cap.int() {
                 d.gpu.cap_w = cap.max(0) as u64 / 1_000_000;
             }
         }
+        if detail {
+            self.addresses(hw, d);
+        }
+    }
+
+    /// IPv4 addresses of the interfaces shown, at most two. They come from
+    /// two tables the kernel offers as files: the local addresses and, to
+    /// tell which interface has each, the directly connected networks.
+    pub fn addresses(&mut self, hw: &Hw, d: &mut Data) {
+        d.ipv4 = None;
+        // a table that fills the buffer may be cut short: better n/a than a wrong answer
+        let Some(local) = read_once(&self.fib_trie, &mut self.buf).filter(|t| t.len() < MAX_TABLE).map(parse::local_ipv4) else {
+            return;
+        };
+        let Some(route) = read_once(&self.route, &mut self.buf).filter(|t| t.len() < MAX_TABLE) else {
+            return;
+        };
+        let shown = |a: &[u8; 4]| parse::route_iface(route, *a).is_some_and(|i| hw.net_shown.iter().any(|s| s.as_bytes() == i));
+        d.ipv4 = Some(local.into_iter().filter(shown).take(2).collect());
     }
 }

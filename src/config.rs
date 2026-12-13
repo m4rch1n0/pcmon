@@ -19,6 +19,19 @@ pub const CPU_WATTS_FILE: &str = "/run/pcmon-rapl/cpu_watts";
 pub const LIQUID_HWMON: &[&str] = &["x53", "z53", "kraken2023"];
 /// Prefix of the hwmon name of the case fans.
 pub const FAN_HWMON: &str = "it87";
+/// Commercial names of the "Navi 21" cards by PCI device id and revision
+/// (the same pairs as libdrm's amdgpu.ids). The kernel offers only the two
+/// numbers; a card that is not listed is shown by chip name and id alone.
+pub const GPU_MODELS: &[(u16, u8, &str)] = &[
+    (0x73a1, 0x00, "AMD Radeon Pro V620"),
+    (0x73a3, 0x00, "AMD Radeon Pro W6800"),
+    (0x73a5, 0xc0, "AMD Radeon RX 6950 XT"),
+    (0x73ae, 0x00, "AMD Radeon Pro V620 MxGPU"),
+    (0x73af, 0xc0, "AMD Radeon RX 6900 XT"),
+    (0x73bf, 0xc0, "AMD Radeon RX 6900 XT"),
+    (0x73bf, 0xc1, "AMD Radeon RX 6800 XT"),
+    (0x73bf, 0xc3, "AMD Radeon RX 6800"),
+];
 
 /// Seconds an alert stays visible after its cause is gone.
 pub const HOLD_S: u64 = 10;

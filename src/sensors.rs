@@ -33,8 +33,11 @@ pub struct Gpu {
     /// device nodes of the card, as the links in /proc/<pid>/fd name them
     pub render_node: String,
     pub card_node: String,
+    /// name of the chip
     pub name: String,
     pub id: String,
+    /// commercial name of the card, when the list in config has it
+    pub model: Option<&'static str>,
     pub vram_total_kb: u64,
     pub sclk_max: u64,
     /// critical limits in millidegrees
@@ -51,6 +54,8 @@ pub struct Hw {
     pub host: String,
     pub os_name: String,
     pub kernel: String,
+    /// empty when /proc/cpuinfo does not name the processor
+    pub cpu_model: String,
     pub ncpu: usize,
     pub cores: Vec<Core>,
     pub pkg_temp: Option<Src>,
@@ -64,6 +69,8 @@ pub struct Hw {
     pub fans: Vec<Src>,
     pub disks: Vec<Disk>,
     pub net_ifaces: Vec<String>,
+    /// the interfaces named on screen: the ones that are up, or all of them
+    pub net_shown: Vec<String>,
     pub net_label: String,
     pub gpu: Option<Gpu>,
 }
@@ -104,6 +111,11 @@ pub fn discover(root: &Root) -> Hw {
             read_once(&root.os_release, &mut buf).and_then(parse::os_release).unwrap_or_default()
         },
         kernel: read_line(&format!("{}/sys/kernel/osrelease", root.proc)).map(|k| parse::clean(&k, 40)).unwrap_or_default(),
+        cpu_model: {
+            // the name is in the first lines; the file goes on for every thread
+            let mut buf = [0u8; 2048];
+            read_once(&format!("{}/cpuinfo", root.proc), &mut buf).and_then(parse::cpu_model).unwrap_or_default()
+        },
         ncpu: 0,
         cores: Vec::new(),
         pkg_temp: None,
@@ -117,6 +129,7 @@ pub fn discover(root: &Root) -> Hw {
         fans: Vec::new(),
         disks: Vec::new(),
         net_ifaces: Vec::new(),
+        net_shown: Vec::new(),
         net_label: String::new(),
         gpu: None,
     };
@@ -229,9 +242,8 @@ pub fn discover(root: &Root) -> Hw {
     hw.net_ifaces.sort();
     let up: Vec<&String> =
         hw.net_ifaces.iter().filter(|i| read_line(&format!("{sys}/class/net/{i}/operstate")).as_deref() == Some("up")).collect();
-    let shown: Vec<&str> =
-        if up.is_empty() { hw.net_ifaces.iter().map(|s| s.as_str()).collect() } else { up.iter().map(|s| s.as_str()).collect() };
-    hw.net_label = parse::clean(&shown.join("+"), 40);
+    hw.net_shown = if up.is_empty() { hw.net_ifaces.clone() } else { up.into_iter().cloned().collect() };
+    hw.net_label = parse::clean(&hw.net_shown.join("+"), 40);
 
     hw.gpu = find_gpu(root);
     hw
@@ -253,10 +265,12 @@ fn find_gpu(root: &Root) -> Option<Gpu> {
     };
     let id = read_line(&format!("{dir}/device")).map(|s| parse::clean(&s, 12)).unwrap_or_default();
     let name = if id.starts_with("0x73a") || id.starts_with("0x73b") { "Navi 21" } else { "AMD" };
+    let model = read_line(&format!("{dir}/revision")).and_then(|rev| parse::gpu_model(&id, &rev));
     let mut gpu = Gpu {
         render_node: node("renderD"),
         card_node: node("card"),
         name: name.to_string(),
+        model,
         id,
         vram_total_kb: read_int(&format!("{dir}/mem_info_vram_total")).map_or(0, |v| v.max(0) as u64 / 1024),
         sclk_max: {

@@ -288,7 +288,110 @@ pub fn os_release(buf: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// "model name" of /proc/cpuinfo, shortened to the commercial name:
+/// "Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz" becomes "Intel Core i9-10900K".
+/// Only plain characters are kept, and at most 40 of them, in whole words.
+pub fn cpu_model(buf: &[u8]) -> Option<String> {
+    let line = lines(buf).find(|l| l.starts_with(b"model name"))?;
+    let value = &line[line.iter().position(|&b| b == b':')? + 1..];
+    let text: String = value.iter().map(|&b| b as char).filter(|c| c.is_ascii_alphanumeric() || " ._()+-@".contains(*c)).collect();
+    let text = text.split('@').next().unwrap_or("").replace("(R)", " ").replace("(TM)", " ").replace("(tm)", " ");
+    let core_count = |w: &str| w.strip_suffix("-Core").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let mut out = String::new();
+    for word in text.split_whitespace().filter(|w| !matches!(*w, "CPU" | "Processor") && !core_count(w)) {
+        if out.len() + word.len() + 1 > 40 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+// ───────────────────────────────── addresses ─────────────────────────────────
+
+/// A hexadecimal number of at most 8 digits, with an optional "0x".
+pub fn hex32(b: &[u8]) -> Option<u32> {
+    let b = b.trim_ascii();
+    let b = b.strip_prefix(b"0x").unwrap_or(b);
+    if b.is_empty() || b.len() > 8 {
+        return None;
+    }
+    b.iter().try_fold(0u32, |v, &c| Some(v << 4 | (c as char).to_digit(16)?))
+}
+
+/// An IPv4 address written as four decimal numbers.
+pub fn ipv4(b: &[u8]) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = b.split(|&c| c == b'.');
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || !part.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        *slot = u8::try_from(uint(part)?).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// /proc/net/fib_trie: the IPv4 addresses of this machine, each one once.
+/// They are the leaves marked "/32 host LOCAL". The kernel offers this table
+/// as a file: the addresses are found without opening a socket.
+pub fn local_ipv4(buf: &[u8]) -> Vec<[u8; 4]> {
+    let mut out = Vec::new();
+    let mut leaf = None;
+    for line in lines(buf) {
+        let line = line.trim_ascii();
+        if let Some(addr) = line.strip_prefix(b"|-- ") {
+            leaf = ipv4(addr);
+        } else if !line.starts_with(b"/") {
+            leaf = None;
+        } else if line == b"/32 host LOCAL" {
+            if let Some(a) = leaf.filter(|a| !out.contains(a)) {
+                if out.len() < 64 {
+                    out.push(a);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// /proc/net/route: the interface whose directly connected network holds the
+/// address (the narrowest one, if several do).
+pub fn route_iface(buf: &[u8], addr: [u8; 4]) -> Option<&[u8]> {
+    // the file prints addresses as they lie in memory, read as one number
+    let addr = u32::from_ne_bytes(addr);
+    let mut best: Option<(u32, &[u8])> = None;
+    for line in lines(buf).skip(1) {
+        let mut f = fields(line);
+        let (Some(iface), Some(dest), Some(gateway), Some(flags)) =
+            (f.next(), f.next().and_then(hex32), f.next().and_then(hex32), f.next().and_then(hex32))
+        else {
+            continue;
+        };
+        let Some(mask) = f.nth(3).and_then(hex32) else {
+            continue;
+        };
+        let up = flags & 1 != 0;
+        if up && gateway == 0 && mask != 0 && addr & mask == dest && best.is_none_or(|(m, _)| mask.count_ones() > m.count_ones()) {
+            best = Some((mask, iface));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
 // ─────────────────────────────────── GPU ─────────────────────────────────────
+
+/// Commercial name of a card from its PCI device id and revision, as the
+/// driver writes them ("0x73bf", "0xc0"). The kernel does not offer the name:
+/// it comes from the short list in config.
+pub fn gpu_model(device: &str, revision: &str) -> Option<&'static str> {
+    let (device, revision) = (hex32(device.as_bytes())?, hex32(revision.as_bytes())?);
+    crate::config::GPU_MODELS.iter().find(|m| u32::from(m.0) == device && u32::from(m.1) == revision).map(|m| m.2)
+}
 
 /// What pcmon uses of the amdgpu `gpu_metrics` table, format 1.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -580,6 +683,83 @@ mod tests {
         assert_eq!(os_release(b"PRETTY_NAME=\"\x1b[31mEvil\x1b[0m $(rm -rf)\"\n").as_deref(), Some("31mEvil0m (rm -rf)"));
         assert_eq!(os_release(b"NAME=x\n"), None);
         assert_eq!(os_release(b"PRETTY_NAME=\"\"\n"), None);
+    }
+
+    #[test]
+    fn cpu_model_names() {
+        let intel = b"processor\t: 0\nvendor_id\t: GenuineIntel\nmodel\t\t: 165\nmodel name\t: Intel(R) Core(TM) i9-10900K CPU @ 3.70GHz\nstepping\t: 5\n";
+        assert_eq!(cpu_model(intel).as_deref(), Some("Intel Core i9-10900K"));
+        let name = |s: &str| cpu_model(format!("model name\t: {s}\n").as_bytes());
+        assert_eq!(name("AMD Ryzen 9 5950X 16-Core Processor").as_deref(), Some("AMD Ryzen 9 5950X"));
+        assert_eq!(name("13th Gen Intel(R) Core(TM) i9-13900K").as_deref(), Some("13th Gen Intel Core i9-13900K"));
+        assert_eq!(name("Intel(R) Xeon(R) Gold 6248R CPU @ 3.00GHz").as_deref(), Some("Intel Xeon Gold 6248R"));
+        // hostile or useless content
+        assert_eq!(name("\x1b[2J\x1b]0;x\x07Evil\u{9b}31m CPU").as_deref(), Some("2J0xEvil31m"));
+        assert_eq!(name(&"word ".repeat(100)).map(|n| n.len()), Some(39));
+        assert_eq!(name(&"x".repeat(500)), None);
+        assert_eq!(name("  "), None);
+        assert_eq!(name("@ 3.70GHz"), None);
+        assert_eq!(cpu_model(b"model name"), None);
+        assert_eq!(cpu_model(b"processor\t: 0\nBogoMIPS\t: 50.00\n"), None);
+        assert_eq!(cpu_model(b""), None);
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(hex32(b"0x73bf"), Some(0x73bf));
+        assert_eq!(hex32(b"00FFFFFF\n"), Some(0x00ff_ffff));
+        assert_eq!((hex32(b""), hex32(b"0x"), hex32(b"123456789"), hex32(b"12g4"), hex32(b"-1")), (None, None, None, None, None));
+        assert_eq!(ipv4(b"192.168.1.10"), Some([192, 168, 1, 10]));
+        for bad in ["", "1.2.3", "1.2.3.4.5", "256.1.1.1", "1..2.3", "a.b.c.d", "1.2.3.4 ", "0001.2.3.4", "-1.2.3.4"] {
+            assert_eq!(ipv4(bad.as_bytes()), None, "{bad:?}");
+        }
+
+        // the same trie is printed for both tables when they are one
+        let table = "  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 127.0.0.0/8 2 0 2\n        +-- 127.0.0.0/31 1 0 0\n           |-- 127.0.0.0\n              /8 host LOCAL\n           |-- 127.0.0.1\n              /32 host LOCAL\n        |-- 127.255.255.255\n           /32 link BROADCAST\n     +-- 192.168.1.0/24 2 0 2\n        |-- 192.168.1.0\n           /24 link UNICAST\n        |-- 192.168.1.10\n           /32 host LOCAL\n        |-- 192.168.1.255\n           /32 link BROADCAST\n     |-- 172.17.0.1\n        /32 host LOCAL\n";
+        let trie = format!("Main:\n{table}Local:\n{table}");
+        assert_eq!(local_ipv4(trie.as_bytes()), vec![[127, 0, 0, 1], [192, 168, 1, 10], [172, 17, 0, 1]]);
+        // a mark without its address, an address that is not one, rubbish
+        assert_eq!(
+            local_ipv4(b"/32 host LOCAL\n|-- 999.1.1.1\n/32 host LOCAL\n+-- 10.0.0.0/8 2 0 2\n/32 host LOCAL\n"),
+            Vec::<[u8; 4]>::new()
+        );
+        assert_eq!(local_ipv4(b"|-- 10.0.0.1\n\x1b[2J\n/32 host LOCAL\n"), Vec::<[u8; 4]>::new());
+        assert_eq!(local_ipv4(b"\xff\xfe\0\0|-- "), Vec::<[u8; 4]>::new());
+        assert_eq!(local_ipv4(b""), Vec::<[u8; 4]>::new());
+
+        // /proc/net/route prints each address as the number its bytes make in memory
+        let n = |a: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(a));
+        #[cfg(target_endian = "little")]
+        assert_eq!(n([192, 168, 50, 0]), "0032A8C0", "as a real x86 machine prints it");
+        let row = |iface: &str, dest: [u8; 4], gw: [u8; 4], flags: &str, mask: [u8; 4]| {
+            format!("{iface}\t{}\t{}\t{flags}\t0\t0\t100\t{}\t0\t0\t0\n", n(dest), n(gw), n(mask))
+        };
+        let route = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n".to_string()
+            + &row("enp7s0", [0, 0, 0, 0], [192, 168, 1, 1], "0003", [0, 0, 0, 0])
+            + &row("docker0", [172, 17, 0, 0], [0, 0, 0, 0], "0001", [255, 255, 0, 0])
+            + &row("wide0", [192, 168, 0, 0], [0, 0, 0, 0], "0001", [255, 255, 0, 0])
+            + &row("enp7s0", [192, 168, 1, 0], [0, 0, 0, 0], "0001", [255, 255, 255, 0])
+            + &row("down0", [10, 0, 0, 0], [0, 0, 0, 0], "0000", [255, 0, 0, 0])
+            + "short0\t00000000\n"
+            + "bad0\tzz\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        let iface = |a: [u8; 4]| route_iface(route.as_bytes(), a).map(|i| String::from_utf8_lossy(i).into_owned());
+        assert_eq!(iface([192, 168, 1, 10]).as_deref(), Some("enp7s0"), "the narrowest network wins");
+        assert_eq!(iface([192, 168, 7, 7]).as_deref(), Some("wide0"));
+        assert_eq!(iface([172, 17, 0, 1]).as_deref(), Some("docker0"));
+        assert_eq!(iface([10, 1, 2, 3]), None, "a route that is not up");
+        assert_eq!(iface([8, 8, 8, 8]), None, "the default route is not a connected network");
+        assert_eq!(route_iface(b"", [192, 168, 1, 10]), None);
+    }
+
+    #[test]
+    fn gpu_model_names() {
+        assert_eq!(gpu_model("0x73bf", "0xc0"), Some("AMD Radeon RX 6900 XT"));
+        assert_eq!(gpu_model("0x73bf", "0xc1"), Some("AMD Radeon RX 6800 XT"));
+        assert_eq!(gpu_model("0x73BF", "0xC3"), Some("AMD Radeon RX 6800"));
+        assert_eq!(gpu_model("0x73bf", "0x00"), None);
+        assert_eq!(gpu_model("0x1234", "0xc0"), None);
+        assert_eq!(gpu_model("", "0xc0"), None);
+        assert_eq!(gpu_model("0x73bf", "?"), None);
     }
 
     pub fn metrics_table() -> Vec<u8> {

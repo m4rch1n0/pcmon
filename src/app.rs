@@ -104,7 +104,7 @@ impl App {
     pub fn prime(&mut self) {
         let detail = self.detail();
         self.sampler.fast(&mut self.hw, &mut self.d, detail);
-        self.sampler.very_slow(&mut self.hw, &mut self.d);
+        self.sampler.very_slow(&mut self.hw, &mut self.d, detail);
         self.procs.restart();
         self.procs.update(&self.root, self.d.forks, self.d.uptime_cs);
     }
@@ -118,7 +118,7 @@ impl App {
             self.sampler.slow(&mut self.hw, &mut self.d, detail);
         }
         if self.tick.is_multiple_of(VSLOW_EVERY) && self.tick > 0 {
-            self.sampler.very_slow(&mut self.hw, &mut self.d);
+            self.sampler.very_slow(&mut self.hw, &mut self.d, detail);
         }
         if self.tick >= self.proc_due {
             self.proc_due = self.tick + PROC_EVERY;
@@ -252,6 +252,7 @@ impl App {
     fn read_detail_now(&mut self) {
         self.sampler.core_temps(&mut self.hw, &mut self.d);
         self.sampler.slow_detail(&mut self.hw, &mut self.d);
+        self.sampler.addresses(&self.hw, &mut self.d);
         self.update_gpu_procs(true);
     }
 
